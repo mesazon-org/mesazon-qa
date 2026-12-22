@@ -1,0 +1,108 @@
+# QA website stack (issue 680), local only, on a tester's own machine:
+#   docker compose up -d        -> http://localhost:8090/qa/ (MailHog: http://localhost:8025)
+#                                  Database tab: http://localhost:8090/qa/#/db (read-only)
+#   docker compose down         -> stop (keeps the database volume; add -v to wipe it)
+#
+# Needs the two local images built from the app repo:
+#   sbt "gateway-core/Docker/publishLocal; wiremock/Docker/publishLocal"
+# Database setup and migrations are read from the app repo, so they always match the gateway
+# image. It is expected next to this repo (../app); set MESAZON_APP_DIR to point elsewhere.
+#
+# Test mode is on (code 123QWE accepted, no text messages) and AI extraction uses WireMock's
+# prepared fake answers. Test mode must never be on anywhere else.
+name: mesazon-qa
+
+services:
+  gateway:
+    image: local/gateway-core:latest
+    restart: always
+    depends_on:
+      postgres:
+        condition: service_started
+      flyway:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:8080:8080" # External
+      - "127.0.0.1:8083:8083" # Docs
+    environment:
+      JAVA_TOOL_OPTIONS: "-XX:InitialRAMPercentage=65.0 -XX:MaxRAMPercentage=65.0 -XX:MaxMetaspaceSize=256m -XX:+UseG1GC -XX:+ExitOnOutOfMemoryError -XX:+UseContainerSupport -XX:+UseCompactObjectHeaders"
+      LOG_LEVEL: INFO
+      DATABASE_NAME: local_db
+      DATABASE_HOST: postgres
+      DATABASE_PORT: 5432
+      DATABASE_USERNAME: local_user
+      DATABASE_PASSWORD: local_password
+      SERVER_ENABLE_DOCS: "true"
+      EMAIL_PROVIDER_HOST: mailhog
+      EMAIL_PROVIDER_PORT: 1025
+      JWT_SECRET_KEY: "Yk8zYkwwNGtVa0JvbE1NSU5lS2dtODdIMWlITzA4cDlZSkRiaFhBZmE4TT0="
+      S3_CLIENT_ORGANIZATION_MEDIA_URI: http://s3:9090
+      IS_DEV: "true"
+      AI_CLIENT_DATA_EXTRACTION_HOST: wiremock
+
+  postgres:
+    image: postgres:17.5-alpine
+    restart: always
+    ports:
+      - "127.0.0.1:5432:5432"
+    environment:
+      POSTGRES_DB: local_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - ${MESAZON_APP_DIR:-../app}/backend/schemas/local/postgres:/docker-entrypoint-initdb.d:ro
+      - postgres_data:/var/lib/postgresql/data
+
+  flyway:
+    image: flyway/flyway:12.0.0-alpine
+    command: -configFiles=/flyway/conf/flyway.config -locations=filesystem:/flyway/sql -schemas=local_schema -connectRetries=60 migrate
+    volumes:
+      - ${MESAZON_APP_DIR:-../app}/backend/schemas/migrations:/flyway/sql:ro
+      - ${MESAZON_APP_DIR:-../app}/backend/schemas/local/flyway:/flyway/conf:ro
+    depends_on:
+      - postgres
+
+  mailhog:
+    image: mailhog/mailhog:v1.0.1
+    restart: always
+    ports:
+      - "127.0.0.1:8025:8025"
+
+  wiremock:
+    image: local/wiremock:latest
+
+  s3:
+    image: adobe/s3mock:5.0.0
+    restart: always
+    environment:
+      - COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS=organization-media
+
+  # Read-only view of the database for the QA website's Database tab, reached through qa-website at /db/.
+  # Every request is rolled back (PGRST_DB_TX_END=rollback), and the web server lets only GET through.
+  db-viewer:
+    image: postgrest/postgrest:v14.18
+    restart: always
+    depends_on:
+      flyway:
+        condition: service_completed_successfully
+    environment:
+      PGRST_DB_URI: postgres://local_user:local_password@postgres:5432/local_db
+      PGRST_DB_SCHEMAS: local_schema
+      PGRST_DB_ANON_ROLE: local_user
+      PGRST_DB_TX_END: rollback
+      PGRST_DB_MAX_ROWS: "1000"
+
+  qa-website:
+    image: nginx:1.30.9-alpine
+    restart: always
+    depends_on:
+      - gateway
+      - db-viewer
+    ports:
+      - "127.0.0.1:8090:80"
+    volumes:
+      - ./frontend/qa-website:/usr/share/nginx/html/qa:ro
+      - ./frontend/qa-website/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+
+volumes:
+  postgres_data:
